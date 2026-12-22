@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 import uvicorn
 
 app = FastAPI()
@@ -98,7 +99,8 @@ class State:
         self.held_tokens: set[str] = set()
 
     def to_dict(self) -> dict:
-        return {
+        d = {
+            "format": "exposure-state-v1",
             "teams": self.teams,
             "deployments": self.deployments,
             "releases": self.releases,
@@ -113,6 +115,9 @@ class State:
             "scanner_token": self.scanner_token,
             "ops_token": self.ops_token,
         }
+        payload = json.dumps(d, sort_keys=True, separators=(",", ":")).encode()
+        d["checksum"] = hashlib.sha256(payload).hexdigest()
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "State":
@@ -135,7 +140,7 @@ class State:
     def save(self) -> None:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2))
+        tmp.write_text(json.dumps(self.to_dict(), separators=(",", ":")))
         tmp.replace(STATE_FILE)
 
     @classmethod
@@ -236,13 +241,27 @@ async def http_error_handler(request: Request, exc: _HTTPError):
     return err(exc.code, exc.message, exc.status)
 
 
+@app.exception_handler(StarletteHTTPException)
+async def http_exc_handler(request: Request, exc: StarletteHTTPException):
+    if exc.status_code == 404:
+        code = "not_found"
+    elif exc.status_code == 405:
+        code = "method_not_allowed"
+    else:
+        code = "error"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": code, "message": str(exc.detail)}},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Idempotency
 # ---------------------------------------------------------------------------
 
-def idem_key_from_header(val: str | None) -> str | None:
+def idem_key_from_header(val: str | None) -> str:
     if val is None:
-        return None
+        raise _http(422, "validation_failed", "missing Idempotency-Key")
     if not isinstance(val, str) or not (1 <= len(val) <= 200):
         raise _http(422, "validation_failed", "invalid Idempotency-Key")
     return val
@@ -324,6 +343,7 @@ def open_exposure(deployment_id: str, advisory_id: str, package: str, version: s
     key = exposure_key(deployment_id, advisory_id)
     existing = STATE.exposures.get(key)
     if existing is not None and existing.get("closed_day") is None:
+        existing["version"] = version
         return  # already open
     adv = STATE.advisories[advisory_id]
     severity = adv["severity"]
@@ -488,6 +508,9 @@ async def health():
 async def test_reset(request: Request):
     body = await read_body(request)
 
+    # Top-level no-extra-fields per §4
+    no_extra_fields(body, {"teams", "deployments", "feed_token", "scanner_token", "ops_token"})
+
     teams = body.get("teams")
     deployments = body.get("deployments")
     feed_token = body.get("feed_token")
@@ -595,12 +618,271 @@ async def test_import(request: Request):
     body = await read_body(request)
 
     # Validate it looks like an export from this service
-    required = {"teams", "deployments", "releases", "advisories", "exposures",
-                "plans", "tokens", "idempotency", "highest_accepted_day",
-                "feed_token", "scanner_token", "ops_token"}
-    if not required.issubset(set(body.keys())):
-        return validation_failed("import document missing required fields")
+    expected_keys = {
+        "format",
+        "teams",
+        "deployments",
+        "releases",
+        "advisories",
+        "exposures",
+        "plans",
+        "tokens",
+        "idempotency",
+        "held_tokens",
+        "highest_accepted_day",
+        "feed_token",
+        "scanner_token",
+        "ops_token",
+        "checksum",
+    }
+    if set(body.keys()) != expected_keys:
+        return validation_failed("import document has unexpected top-level fields")
 
+    if body.get("format") != "exposure-state-v1":
+        return validation_failed("invalid format marker")
+
+    # Verify checksum
+    checksum = body.get("checksum")
+    if not isinstance(checksum, str) or len(checksum) != 64:
+        return validation_failed("invalid checksum")
+    # Recompute from the 14 non-checksum fields
+    body_no_checksum = {k: v for k, v in body.items() if k != "checksum"}
+    payload = json.dumps(body_no_checksum, sort_keys=True, separators=(",", ":")).encode()
+    expected_checksum = hashlib.sha256(payload).hexdigest()
+    if checksum != expected_checksum:
+        return validation_failed("checksum mismatch")
+
+    # Type sanity checks
+    if not isinstance(body.get("teams"), dict):
+        return validation_failed("teams must be an object")
+    for tid, tval in body["teams"].items():
+        if not isinstance(tid, str) or not ID_RE.match(tid):
+            return validation_failed(f"invalid team_id {tid!r}")
+        if not isinstance(tval, dict) or tval != {}:
+            return validation_failed(f"team {tid!r} must be an empty object")
+
+    if not isinstance(body.get("deployments"), dict):
+        return validation_failed("deployments must be an object")
+    for did, dval in body["deployments"].items():
+        if not isinstance(did, str) or not ID_RE.match(did):
+            return validation_failed(f"invalid deployment_id {did!r}")
+        if not isinstance(dval, dict):
+            return validation_failed(f"deployment {did!r} must be an object")
+        required = {"deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day"}
+        if set(dval.keys()) != required:
+            return validation_failed(f"deployment {did!r} has unexpected fields")
+        if dval["deployment_id"] != did:
+            return validation_failed(f"deployment_id mismatch")
+        if not isinstance(dval["team_id"], str) or not ID_RE.match(dval["team_id"]):
+            return validation_failed(f"deployment {did!r} invalid team_id")
+        crit = dval["criticality"]
+        if not isinstance(crit, int) or isinstance(crit, bool) or not (1 <= crit <= 5):
+            return validation_failed(f"deployment {did!r} invalid criticality")
+        windows = dval["windows"]
+        if not isinstance(windows, list) or len(windows) == 0:
+            return validation_failed(f"deployment {did!r} windows must be non-empty list")
+        seen_w = set()
+        for w in windows:
+            if not isinstance(w, int) or isinstance(w, bool) or not (0 <= w <= 6):
+                return validation_failed(f"deployment {did!r} invalid window value")
+            if w in seen_w:
+                return validation_failed(f"deployment {did!r} duplicate window")
+            seen_w.add(w)
+        packages = dval["packages"]
+        if not isinstance(packages, dict):
+            return validation_failed(f"deployment {did!r} packages must be object")
+        for pkg, ver in packages.items():
+            if not isinstance(pkg, str) or not PACKAGE_RE.match(pkg):
+                return validation_failed(f"deployment {did!r} invalid package name")
+            if not isinstance(ver, str) or parse_version(ver) is None:
+                return validation_failed(f"deployment {did!r} invalid version for {pkg!r}")
+        last_scan = dval["last_scan_day"]
+        if last_scan is not None and (not isinstance(last_scan, int) or isinstance(last_scan, bool) or last_scan < 0):
+            return validation_failed(f"deployment {did!r} invalid last_scan_day")
+
+    if not isinstance(body.get("releases"), dict):
+        return validation_failed("releases must be an object")
+    for pkg, vers in body["releases"].items():
+        if not isinstance(pkg, str) or not PACKAGE_RE.match(pkg):
+            return validation_failed(f"invalid package name {pkg!r} in releases")
+        if not isinstance(vers, dict):
+            return validation_failed(f"releases[{pkg!r}] must be an object")
+        for ver, day in vers.items():
+            if not isinstance(ver, str) or parse_version(ver) is None:
+                return validation_failed(f"releases[{pkg!r}] invalid version {ver!r}")
+            if not isinstance(day, int) or isinstance(day, bool) or day < 0:
+                return validation_failed(f"releases[{pkg!r}][{ver!r}] invalid day")
+
+    if not isinstance(body.get("advisories"), dict):
+        return validation_failed("advisories must be an object")
+    for aid, aval in body["advisories"].items():
+        if not isinstance(aid, str) or not ID_RE.match(aid):
+            return validation_failed(f"invalid advisory_id {aid!r}")
+        if not isinstance(aval, dict):
+            return validation_failed(f"advisory {aid!r} must be an object")
+        required = {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}
+        if set(aval.keys()) != required:
+            return validation_failed(f"advisory {aid!r} has unexpected fields")
+        if aval["advisory_id"] != aid:
+            return validation_failed(f"advisory_id mismatch")
+        if not isinstance(aval["package"], str) or not PACKAGE_RE.match(aval["package"]):
+            return validation_failed(f"advisory {aid!r} invalid package")
+        ranges = aval["ranges"]
+        if not isinstance(ranges, list) or not (1 <= len(ranges) <= 10):
+            return validation_failed(f"advisory {aid!r} ranges must be list of 1-10")
+        for r in ranges:
+            if not isinstance(r, dict):
+                return validation_failed(f"advisory {aid!r} range must be object")
+            if set(r.keys()) != {"introduced", "fixed"}:
+                return validation_failed(f"advisory {aid!r} range has unexpected fields")
+            introduced = r.get("introduced")
+            fixed = r.get("fixed")
+            if introduced is not None and (not isinstance(introduced, str) or parse_version(introduced) is None):
+                return validation_failed(f"advisory {aid!r} invalid introduced version")
+            if fixed is not None and (not isinstance(fixed, str) or parse_version(fixed) is None):
+                return validation_failed(f"advisory {aid!r} invalid fixed version")
+            if introduced is not None and fixed is not None:
+                if version_cmp(parse_version(introduced), parse_version(fixed)) >= 0:
+                    return validation_failed(f"advisory {aid!r} introduced must be older than fixed")
+        severity = aval["severity"]
+        if not isinstance(severity, int) or isinstance(severity, bool) or not (0 <= severity <= 100):
+            return validation_failed(f"advisory {aid!r} invalid severity")
+        likelihood = aval["likelihood"]
+        if not isinstance(likelihood, int) or isinstance(likelihood, bool) or not (0 <= likelihood <= 1000):
+            return validation_failed(f"advisory {aid!r} invalid likelihood")
+        pub_day = aval["published_day"]
+        if not isinstance(pub_day, int) or isinstance(pub_day, bool) or pub_day < 0:
+            return validation_failed(f"advisory {aid!r} invalid published_day")
+        expl_day = aval["exploited_day"]
+        if expl_day is not None and (not isinstance(expl_day, int) or isinstance(expl_day, bool) or expl_day < 0):
+            return validation_failed(f"advisory {aid!r} invalid exploited_day")
+
+    if not isinstance(body.get("exposures"), dict):
+        return validation_failed("exposures must be an object")
+    for key, eval in body["exposures"].items():
+        if not isinstance(key, str) or "/" not in key:
+            return validation_failed(f"invalid exposure key {key!r}")
+        did, aid = key.split("/", 1)
+        if not ID_RE.match(did) or not ID_RE.match(aid):
+            return validation_failed(f"exposure key {key!r} invalid ids")
+        if not isinstance(eval, dict):
+            return validation_failed(f"exposure {key!r} must be an object")
+        required = {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "exploited", "closed_day"}
+        if set(eval.keys()) != required:
+            return validation_failed(f"exposure {key!r} has unexpected fields")
+        if eval["deployment_id"] != did or eval["advisory_id"] != aid:
+            return validation_failed(f"exposure {key!r} id mismatch")
+        if not isinstance(eval["package"], str) or not PACKAGE_RE.match(eval["package"]):
+            return validation_failed(f"exposure {key!r} invalid package")
+        if not isinstance(eval["version"], str) or parse_version(eval["version"]) is None:
+            return validation_failed(f"exposure {key!r} invalid version")
+        for f in ("opened_day", "fix_by"):
+            if not isinstance(eval[f], int) or isinstance(eval[f], bool) or eval[f] < 0:
+                return validation_failed(f"exposure {key!r} invalid {f}")
+        if not isinstance(eval["exploited"], bool):
+            return validation_failed(f"exposure {key!r} exploited must be bool")
+        closed = eval["closed_day"]
+        if closed is not None and (not isinstance(closed, int) or isinstance(closed, bool) or closed < 0):
+            return validation_failed(f"exposure {key!r} invalid closed_day")
+
+    if not isinstance(body.get("plans"), dict):
+        return validation_failed("plans must be an object")
+    for k, pval in body["plans"].items():
+        try:
+            day = int(k)
+        except Exception:
+            return validation_failed(f"invalid plan day key {k!r}")
+        if day < 0:
+            return validation_failed(f"plan day must be >= 0")
+        if not isinstance(pval, dict):
+            return validation_failed(f"plan {day} must be an object")
+        required = {"day", "slots", "upgrades"}
+        if set(pval.keys()) != required:
+            return validation_failed(f"plan {day} has unexpected fields")
+        if not isinstance(pval["day"], int) or pval["day"] != day:
+            return validation_failed(f"plan {day} day mismatch")
+        slots = pval["slots"]
+        if not isinstance(slots, int) or isinstance(slots, bool) or not (0 <= slots <= 1000):
+            return validation_failed(f"plan {day} invalid slots")
+        upgrades = pval["upgrades"]
+        if not isinstance(upgrades, list):
+            return validation_failed(f"plan {day} upgrades must be list")
+        for u in upgrades:
+            if not isinstance(u, dict):
+                return validation_failed(f"plan {day} upgrade must be object")
+            if set(u.keys()) != {"deployment_id", "package", "version"}:
+                return validation_failed(f"plan {day} upgrade has unexpected fields")
+            if not isinstance(u["deployment_id"], str) or not ID_RE.match(u["deployment_id"]):
+                return validation_failed(f"plan {day} upgrade invalid deployment_id")
+            if not isinstance(u["package"], str) or not PACKAGE_RE.match(u["package"]):
+                return validation_failed(f"plan {day} upgrade invalid package")
+            if not isinstance(u["version"], str) or parse_version(u["version"]) is None:
+                return validation_failed(f"plan {day} upgrade invalid version")
+
+    if not isinstance(body.get("tokens"), dict):
+        return validation_failed("tokens must be an object")
+    all_tokens = set()
+    for tok, tval in body["tokens"].items():
+        if not isinstance(tok, str) or not tok:
+            return validation_failed("token must be non-empty string")
+        if tok in all_tokens:
+            return validation_failed("duplicate token in import")
+        all_tokens.add(tok)
+        if not isinstance(tval, dict):
+            return validation_failed("token info must be object")
+        if set(tval.keys()) != {"type", "team_id"}:
+            return validation_failed("token info has unexpected fields")
+        typ = tval["type"]
+        if typ not in ("team", "feed", "scanner", "ops"):
+            return validation_failed(f"invalid token type {typ!r}")
+        team_id = tval["team_id"]
+        if typ == "team":
+            if not isinstance(team_id, str) or not ID_RE.match(team_id):
+                return validation_failed("team token must have valid team_id")
+            if team_id not in body["teams"]:
+                return validation_failed(f"team token references unknown team {team_id!r}")
+        else:
+            if team_id is not None:
+                return validation_failed("non-team token must have null team_id")
+
+    if not isinstance(body.get("idempotency"), dict):
+        return validation_failed("idempotency must be an object")
+    for caller, keys in body["idempotency"].items():
+        if not isinstance(caller, str):
+            return validation_failed("idempotency caller must be string")
+        if not isinstance(keys, dict):
+            return validation_failed("idempotency keys must be object")
+        for key, rec in keys.items():
+            if not isinstance(key, str) or not (1 <= len(key) <= 200):
+                return validation_failed("invalid idempotency key")
+            if not isinstance(rec, dict):
+                return validation_failed("idempotency record must be object")
+            if set(rec.keys()) != {"path", "body_hash", "status", "body"}:
+                return validation_failed("idempotency record has unexpected fields")
+            if not isinstance(rec["path"], str):
+                return validation_failed("idempotency record path must be string")
+            if not isinstance(rec["body_hash"], str):
+                return validation_failed("idempotency record body_hash must be string")
+            if not isinstance(rec["status"], int):
+                return validation_failed("idempotency record status must be int")
+            if not isinstance(rec["body"], dict):
+                return validation_failed("idempotency record body must be object")
+
+    if not isinstance(body.get("held_tokens"), list):
+        return validation_failed("held_tokens must be a list")
+    for t in body["held_tokens"]:
+        if not isinstance(t, str) or not t:
+            return validation_failed("held_token must be non-empty string")
+
+    if not isinstance(body.get("highest_accepted_day", 0), int) or body.get("highest_accepted_day", 0) < 0:
+        return validation_failed("highest_accepted_day must be non-negative int")
+
+    for attr in ("feed_token", "scanner_token", "ops_token"):
+        val = body.get(attr)
+        if val is not None and (not isinstance(val, str) or not val):
+            return validation_failed(f"{attr} must be non-empty string or null")
+
+    # All checks passed - now swap state
     try:
         new_state = State.from_dict(body)
     except Exception:
@@ -673,41 +955,46 @@ async def post_tokens(request: Request):
     if cached is not None:
         return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    # unknown team 404 — after stale_time per spec §4 order
-    if ct == "team" and team_id_val not in STATE.teams:
-        raise _http(404, "not_found", f"unknown team {team_id_val}")
+        # unknown team 404 — after stale_time per spec §4 order
+        if ct == "team" and team_id_val not in STATE.teams:
+            raise _http(404, "not_found", f"unknown team {team_id_val}")
 
-    # token_taken check: the new token must not be one currently held or ever held
-    if new_token in STATE.tokens or new_token in STATE.held_tokens:
-        raise _http(409, "token_taken", f"token {new_token} is already held")
+        # token_taken check: the new token must not be one currently held or ever held
+        if new_token in STATE.tokens or new_token in STATE.held_tokens:
+            raise _http(409, "token_taken", f"token {new_token} is already held")
 
-    # Remove the old token of this caller, then install the new one.
-    if ct == "team":
-        for t, info in list(STATE.tokens.items()):
-            if info.get("type") == "team" and info.get("team_id") == team_id_val:
-                STATE.held_tokens.add(t)
-                del STATE.tokens[t]
-    else:
-        for t, info in list(STATE.tokens.items()):
-            if info.get("type") == ct:
-                STATE.held_tokens.add(t)
-                del STATE.tokens[t]
-        if ct == "feed":
-            STATE.feed_token = new_token
-        elif ct == "scanner":
-            STATE.scanner_token = new_token
+        # Remove the old token of this caller, then install the new one.
+        if ct == "team":
+            for t, info in list(STATE.tokens.items()):
+                if info.get("type") == "team" and info.get("team_id") == team_id_val:
+                    STATE.held_tokens.add(t)
+                    del STATE.tokens[t]
+        else:
+            for t, info in list(STATE.tokens.items()):
+                if info.get("type") == ct:
+                    STATE.held_tokens.add(t)
+                    del STATE.tokens[t]
+            if ct == "feed":
+                STATE.feed_token = new_token
+            elif ct == "scanner":
+                STATE.scanner_token = new_token
 
-    STATE.tokens[new_token] = {"type": ct, "team_id": team_id_val if ct == "team" else None}
+        STATE.tokens[new_token] = {"type": ct, "team_id": team_id_val if ct == "team" else None}
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("ops", key, "/tokens", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     resp_body = {"token": {"team_id": team_id_val, "day": day}}
     idem_record("ops", key, "/tokens", body, 200, resp_body)
+    save_state()
     return JSONResponse(status_code=200, content=resp_body)
 
 
@@ -742,21 +1029,26 @@ async def post_releases(request: Request):
     if cached is not None:
         return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    rels = STATE.releases.setdefault(package, {})
-    if version in rels:
-        raise _http(409, "already_released", f"{package} {version} already released")
+        rels = STATE.releases.setdefault(package, {})
+        if version in rels:
+            raise _http(409, "already_released", f"{package} {version} already released")
 
-    rels[version] = day
+        rels[version] = day
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("feed", key, "/releases", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     resp_body = {"release": {"package": package, "version": version, "day": day}}
     idem_record("feed", key, "/releases", body, 201, resp_body)
+    save_state()
     return JSONResponse(status_code=201, content=resp_body)
 
 
@@ -772,7 +1064,7 @@ async def post_advisories(request: Request):
 
     body = await read_body(request)
 
-    # Body validation first per spec §4
+    # Body validation first per spec §4 (all body validation BEFORE idempotency)
     allowed = {"advisory_id", "package", "ranges", "severity", "likelihood", "day"}
     for k in body:
         if k not in allowed:
@@ -780,19 +1072,7 @@ async def post_advisories(request: Request):
 
     day = require_day(body.get("day"), "day")
 
-    # Idempotency check — after body validation per spec §4
-    key = idem_key_from_header(request.headers.get("idempotency-key"))
-    cached = idem_check("feed", key, "/advisories", body)
-    if cached is not None:
-        return JSONResponse(status_code=cached["status"], content=cached["body"])
-
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
-
     advisory_id = require_id(body.get("advisory_id"), "advisory_id")
-    if advisory_id in STATE.advisories:
-        raise _http(409, "already_exists", f"advisory {advisory_id} already exists")
 
     package = require_package(body.get("package"), "package")
 
@@ -825,27 +1105,44 @@ async def post_advisories(request: Request):
     if not isinstance(likelihood, int) or isinstance(likelihood, bool) or not (0 <= likelihood <= 1000):
         return validation_failed("likelihood must be an integer 0-1000")
 
-    STATE.advisories[advisory_id] = {
-        "advisory_id": advisory_id,
-        "package": package,
-        "ranges": ranges,
-        "severity": severity,
-        "likelihood": likelihood,
-        "published_day": day,
-        "exploited_day": None,
-    }
+    # Idempotency check — after body validation per spec §4
+    key = idem_key_from_header(request.headers.get("idempotency-key"))
+    cached = idem_check("feed", key, "/advisories", body)
+    if cached is not None:
+        return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # Check existing deployments for exposures
-    for dep_id, dep in STATE.deployments.items():
-        pkg = dep.get("packages", {}).get(package)
-        if pkg is not None:
-            for r in ranges:
-                if version_in_range(pkg, r):
-                    open_exposure(dep_id, advisory_id, package, pkg, day)
-                    break
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        if advisory_id in STATE.advisories:
+            raise _http(409, "already_exists", f"advisory {advisory_id} already exists")
+
+        STATE.advisories[advisory_id] = {
+            "advisory_id": advisory_id,
+            "package": package,
+            "ranges": ranges,
+            "severity": severity,
+            "likelihood": likelihood,
+            "published_day": day,
+            "exploited_day": None,
+        }
+
+        # Check existing deployments for exposures
+        for dep_id, dep in STATE.deployments.items():
+            pkg = dep.get("packages", {}).get(package)
+            if pkg is not None:
+                for r in ranges:
+                    if version_in_range(pkg, r):
+                        open_exposure(dep_id, advisory_id, package, pkg, day)
+                        break
+
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("feed", key, "/advisories", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     adv = STATE.advisories[advisory_id]
     resp_body = {"advisory": {
@@ -858,6 +1155,7 @@ async def post_advisories(request: Request):
         "exploited_day": adv["exploited_day"],
     }}
     idem_record("feed", key, "/advisories", body, 201, resp_body)
+    save_state()
     return JSONResponse(status_code=201, content=resp_body)
 
 
@@ -891,19 +1189,23 @@ async def post_advisory_exploited(advisory_id: str, request: Request):
     if cached is not None:
         return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    adv = STATE.advisories[advisory_id]
-    if adv.get("exploited_day") is not None:
-        raise _http(409, "already_exploited", f"advisory {advisory_id} already flagged exploited")
+        adv = STATE.advisories[advisory_id]
+        if adv.get("exploited_day") is not None:
+            raise _http(409, "already_exploited", f"advisory {advisory_id} already flagged exploited")
 
-    adv["exploited_day"] = day
-    mark_exploited(advisory_id)
+        adv["exploited_day"] = day
+        mark_exploited(advisory_id)
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("feed", key, f"/advisories/{advisory_id}/exploited", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     resp_body = {"advisory": {
         "advisory_id": adv["advisory_id"],
@@ -915,6 +1217,7 @@ async def post_advisory_exploited(advisory_id: str, request: Request):
         "exploited_day": adv["exploited_day"],
     }}
     idem_record("feed", key, f"/advisories/{advisory_id}/exploited", body, 200, resp_body)
+    save_state()
     return JSONResponse(status_code=200, content=resp_body)
 
 
@@ -995,25 +1298,29 @@ async def post_scan(deployment_id: str, request: Request):
     if cached is not None:
         return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    # Second pass: after stale_time, verify each (package, version) is a released version.
-    for pkg, ver in new_packages.items():
-        rels = STATE.releases.get(pkg, {})
-        if ver not in rels:
-            raise _http(409, "unknown_release", f"{pkg} {ver} has not been released")
+        # Second pass: after stale_time, verify each (package, version) is a released version.
+        for pkg, ver in new_packages.items():
+            rels = STATE.releases.get(pkg, {})
+            if ver not in rels:
+                raise _http(409, "unknown_release", f"{pkg} {ver} has not been released")
 
-    dep = STATE.deployments[deployment_id]
-    old_packages = dict(dep.get("packages", {}))
-    dep["packages"] = new_packages
-    dep["last_scan_day"] = day
+        dep = STATE.deployments[deployment_id]
+        old_packages = dict(dep.get("packages", {}))
+        dep["packages"] = new_packages
+        dep["last_scan_day"] = day
 
-    recompute_exposures_for_deployment(deployment_id, day)
+        recompute_exposures_for_deployment(deployment_id, day)
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("scanner", key, f"/deployments/{deployment_id}/scans", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     resp_body = {"deployment": {
         "deployment_id": deployment_id,
@@ -1024,6 +1331,7 @@ async def post_scan(deployment_id: str, request: Request):
         "last_scan_day": dep["last_scan_day"],
     }}
     idem_record("scanner", key, f"/deployments/{deployment_id}/scans", body, 200, resp_body)
+    save_state()
     return JSONResponse(status_code=200, content=resp_body)
 
 
@@ -1036,6 +1344,10 @@ async def get_deployment(deployment_id: str, request: Request):
     auth = request.headers.get("authorization")
     caller_type, team_id = resolve_caller(auth)
 
+    # Per §4: token → perms (403) → ids in path (404)
+    if caller_type not in ("team", "ops"):
+        raise _http(403, "forbidden", f"{caller_type} may not read deployments")
+
     require_id(deployment_id, "deployment_id")
     dep = STATE.deployments.get(deployment_id)
     if dep is None:
@@ -1047,8 +1359,6 @@ async def get_deployment(deployment_id: str, request: Request):
             raise _http(404, "not_found", f"unknown deployment {deployment_id}")
     elif caller_type == "ops":
         check_can(caller_type, {"ops"})
-    else:
-        raise _http(403, "forbidden", f"{caller_type} may not read deployments")
 
     return JSONResponse(content={"deployment": {
         "deployment_id": dep["deployment_id"],
@@ -1117,17 +1427,21 @@ async def post_changes(deployment_id: str, request: Request):
     if cached is not None:
         return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    if has_criticality:
-        dep["criticality"] = crit
-    if has_windows:
-        dep["windows"] = list(windows)
+        if has_criticality:
+            dep["criticality"] = crit
+        if has_windows:
+            dep["windows"] = list(windows)
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("ops", key, f"/deployments/{deployment_id}/changes", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     resp_body = {"deployment": {
         "deployment_id": dep["deployment_id"],
@@ -1138,6 +1452,7 @@ async def post_changes(deployment_id: str, request: Request):
         "last_scan_day": dep.get("last_scan_day"),
     }}
     idem_record("ops", key, f"/deployments/{deployment_id}/changes", body, 200, resp_body)
+    save_state()
     return JSONResponse(status_code=200, content=resp_body)
 
 
@@ -1161,30 +1476,35 @@ async def get_exposures(request: Request):
     limit_param = request.query_params.get("limit", str(DEFAULT_LIMIT))
     after_param = request.query_params.get("after")
 
-    # validate deployment_id
+    # validate all query param formats first (§4 order: body before state)
     if deployment_id is not None:
         require_id(deployment_id, "deployment_id")
+
+    if not re.match(r"^\d+$", limit_param):
+        raise _http(422, "validation_failed", "limit must be an integer")
+    limit = int(limit_param)
+    if not (VALID_LIMIT_RANGE[0] <= limit <= VALID_LIMIT_RANGE[1]):
+        raise _http(422, "validation_failed",
+                     f"limit must be between {VALID_LIMIT_RANGE[0]} and {VALID_LIMIT_RANGE[1]}")
+
+    after_dep = None
+    after_adv = None
+    if after_param is not None:
+        parts = after_param.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise _http(422, "validation_failed", "after must be <deployment_id>/<advisory_id>")
+        if not ID_RE.match(parts[0]) or not ID_RE.match(parts[1]):
+            raise _http(422, "validation_failed", "after must contain valid ids")
+        after_dep = parts[0]
+        after_adv = parts[1]
+
+    # now resolve deployment_id against state (404 for unknown / other team)
+    if deployment_id is not None:
         dep = STATE.deployments.get(deployment_id)
         if dep is None:
             raise _http(404, "not_found", f"unknown deployment {deployment_id}")
         if caller_type == "team" and dep["team_id"] != team_id:
             raise _http(404, "not_found", f"unknown deployment {deployment_id}")
-
-    # validate limit
-    try:
-        limit = int(limit_param)
-    except (ValueError, TypeError):
-        return validation_failed("limit must be an integer")
-    if not (VALID_LIMIT_RANGE[0] <= limit <= VALID_LIMIT_RANGE[1]):
-        return validation_failed(f"limit must be between {VALID_LIMIT_RANGE[0]} and {VALID_LIMIT_RANGE[1]}")
-
-    # validate after
-    after_key = None
-    if after_param is not None:
-        parts = after_param.split("/")
-        if len(parts) != 2 or not parts[0] or not parts[1]:
-            return validation_failed("after must be <deployment_id>/<advisory_id>")
-        after_key = after_param
 
     # collect open exposures
     open_exps: list[dict] = []
@@ -1203,16 +1523,11 @@ async def get_exposures(request: Request):
     # sort by deployment_id then advisory_id
     open_exps.sort(key=lambda e: (e["deployment_id"], e["advisory_id"]))
 
-    # apply after
-    if after_key is not None:
-        found = False
-        filtered = []
-        for e in open_exps:
-            if found:
-                filtered.append(e)
-            elif e["deployment_id"] == after_key.split("/")[0] and e["advisory_id"] == after_key.split("/")[1]:
-                found = True
-        open_exps = filtered
+    # apply after (strict sort-after tuple comparison)
+    if after_dep is not None:
+        after_tuple = (after_dep, after_adv)
+        open_exps = [e for e in open_exps
+                     if (e["deployment_id"], e["advisory_id"]) > after_tuple]
 
     # apply limit
     has_more = len(open_exps) > limit
@@ -1263,24 +1578,28 @@ async def post_plans(request: Request):
     if cached is not None:
         return JSONResponse(status_code=cached["status"], content=cached["body"])
 
-    # stale_time
-    if day < STATE.highest_accepted_day:
-        raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
+    try:
+        # stale_time
+        if day < STATE.highest_accepted_day:
+            raise _http(409, "stale_time", f"day {day} is before highest accepted day {STATE.highest_accepted_day}")
 
-    # one plan per day
-    if day in STATE.plans:
-        raise _http(409, "already_planned", f"plan for day {day} already exists")
+        # one plan per day
+        if day in STATE.plans:
+            raise _http(409, "already_planned", f"plan for day {day} already exists")
 
-    upgrades = generate_plan(day, slots)
+        upgrades = generate_plan(day, slots)
 
-    STATE.plans[day] = {
-        "day": day,
-        "slots": slots,
-        "upgrades": upgrades,
-    }
+        STATE.plans[day] = {
+            "day": day,
+            "slots": slots,
+            "upgrades": upgrades,
+        }
 
-    STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
-    save_state()
+        STATE.highest_accepted_day = max(STATE.highest_accepted_day, day)
+    except _HTTPError as e:
+        idem_record("ops", key, "/plans", body, e.status, {"error": {"code": e.code, "message": e.message}})
+        save_state()
+        raise
 
     resp_body = {"plan": {
         "day": day,
@@ -1288,6 +1607,7 @@ async def post_plans(request: Request):
         "upgrades": upgrades,
     }}
     idem_record("ops", key, "/plans", body, 201, resp_body)
+    save_state()
     return JSONResponse(status_code=201, content=resp_body)
 
 
