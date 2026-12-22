@@ -38,8 +38,12 @@ All non-`/_test/`, non-`/health` endpoints require
 `Authorization: Bearer <token>` (401 `unauthenticated` if missing/unknown,
 403 `forbidden` if the caller may not make the call).
 
-All state-changing `POST` endpoints (except `/_test/*`) require an
-`Idempotency-Key` header (1–200 chars).
+All state-changing `POST` endpoints (except `/_test/*`) may carry an
+optional `Idempotency-Key` header (1–200 chars). If a key is present, it is
+scoped to the caller and path; resending the same key with the same body
+replays the cached response. Reusing a key with a different body or path is
+`409 idempotency_key_reuse`. Without the header, every request executes and
+no idempotency bookkeeping occurs.
 
 Every state-changing request carries a `day` (integer ≥ 0); a day lower than the
 highest accepted day is refused with `409 stale_time`.
