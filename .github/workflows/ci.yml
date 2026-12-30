@@ -1,0 +1,16 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Smoke check
+        run: |
+          python3 -m py_compile stage-1/app/main.py
+          python3 -c "import json; json.load(open('room.json')); json.load(open('usage.json'))"
