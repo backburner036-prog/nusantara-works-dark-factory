@@ -1,5 +1,8 @@
 # Dark Factory — Nusantara Works
 
+**Docs:** [FAQ](FAQ.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG](CHANGELOG.md)
+
+
 Entry for the Dark Factory Hackathon (Starfield Labs + BAND): a three-seat
 agent factory that plans, implements, and independently checks its own work in
 a BAND room, and the service that factory produced.
