@@ -20,3 +20,5 @@ Team: AKAS (solo human coordinator). Track: Exposure.
 
 The code under `stage-*/` was written by the seats in the room, not by hand;
 the room log and commit history show the handoffs that produced it.
+
+**Docs:** [Development guide](docs/DEVELOPMENT.md)
