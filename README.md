@@ -22,3 +22,5 @@ The code under `stage-*/` was written by the seats in the room, not by hand;
 the room log and commit history show the handoffs that produced it.
 
 **Docs:** [Development guide](docs/DEVELOPMENT.md)
+
+**Docs:** [Troubleshooting](docs/TROUBLESHOOTING.md)
